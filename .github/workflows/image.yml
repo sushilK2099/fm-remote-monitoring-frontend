@@ -1,0 +1,92 @@
+name: Image
+
+# Builds this repo's Docker image and pushes it to GHCR as ghcr.io/x38-ai-labs/<repo>.
+# Canonical copy: x38-ai-labs/fm-deploy ci/image.yml, installed into each module repo by
+# ci/install.sh. Every copy is identical; edit the canonical one and re-install.
+#
+# ── When it runs ────────────────────────────────────────────────────────────────────────────
+#   a tag v<version>   (git tag v1.0.1 && git push origin v1.0.1) → image tags 1.0.1 and sha-<short>.
+#                      The tag must equal package.json's version, or the build stops: an org's
+#                      MASTERS_RELEASE=1.0.1 (in an org's env file) must mean exactly that code.
+#   by hand            (Actions → Image → Run workflow) → image tag sha-<short> only, for trying a
+#                      commit without releasing it.
+#
+# ── Tokens ──────────────────────────────────────────────────────────────────────────────────
+#   push to GHCR       the run's own GITHUB_TOKEN (packages: write). No stored push token anywhere.
+#   @x38-ai-labs/*     installed during the build from GitHub Packages. PACKAGES_READ_TOKEN (a
+#                      read:packages token, as tests.yml uses) if set, else GITHUB_TOKEN. It reaches
+#                      the build as a BuildKit secret, never a layer: no image contains it.
+#
+# The image is private, like the repo it is linked to (the org.opencontainers.image.source label).
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: image-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: The tag matches package.json
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          want="$(node -p "require('./package.json').version")"
+          got="${GITHUB_REF_NAME#v}"
+          if [ "$want" != "$got" ]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} does not match package.json version ${want}. Bump package.json, commit, and tag v${want}."
+            exit 1
+          fi
+
+      - name: npm token for the build (a file outside the build context)
+        run: |
+          printf '@x38-ai-labs:registry=https://npm.pkg.github.com\n//npm.pkg.github.com/:_authToken=%s\n' "$NPM_TOKEN" > "$RUNNER_TEMP/npmrc"
+        env:
+          NPM_TOKEN: ${{ secrets.PACKAGES_READ_TOKEN || secrets.GITHUB_TOKEN }}
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=sha,format=short
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          secret-files: npmrc=${{ runner.temp }}/npmrc
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Summary
+        run: |
+          {
+            echo "### Pushed"
+            echo '```'
+            echo "${{ steps.meta.outputs.tags }}"
+            echo '```'
+            echo "Use it: set this image's <SERVICE>_RELEASE line (e.g. MASTERS_RELEASE) in an org's env file to the version or sha-..., then ./fm.sh <org> pull && ./fm.sh <org> up -d"
+          } >> "$GITHUB_STEP_SUMMARY"
