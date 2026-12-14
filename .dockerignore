@@ -1,0 +1,11 @@
+.env
+.env.*
+node_modules
+.next
+coverage
+*.md
+.git
+Dockerfile
+.dockerignore
+# The npm token reaches the build as a BuildKit secret only; a repo-level .npmrc must never be copied in.
+.npmrc
